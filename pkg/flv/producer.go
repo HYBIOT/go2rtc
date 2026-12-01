@@ -43,11 +43,27 @@ const (
 	TagVideo = 9
 	TagData  = 18
 
-	CodecAAC = 10
+	CodecPCMA = 7 // G.711 A-law, 8 kHz mono
+	CodecPCMU = 8 // G.711 mu-law, 8 kHz mono
+	CodecAAC  = 10
 
 	CodecH264 = 7
 	CodecHEVC = 12
 )
+
+// probeTimeout - how long the probe waits for the video and audio headers.
+var probeTimeout = 5 * time.Second
+
+// probeVideoTimeout - how long the probe keeps waiting for the video header
+// while video tags ARE arriving without one.
+//
+// A publisher that joins a running encoder sends the AVC/HEVC sequence header
+// only with its next keyframe. A Hiview (Juan) HW-33MPT304-4G pushes a keyframe
+// every 10.7 s over RTMP, so with probeTimeout alone the header arrived in time
+// on 3 of 7 connections; on the other 4 the stream had no media for as long as
+// that connection lived (measured 2026-12-01). The longer wait applies only
+// once a video tag has been seen, so a source with no video is not held back.
+var probeVideoTimeout = 20 * time.Second
 
 const (
 	PacketTypeAVCHeader = iota
@@ -85,12 +101,22 @@ func (c *Producer) Start() error {
 
 		switch pkt.PayloadType {
 		case TagAudio:
-			if c.audio == nil || pkt.Payload[1] == 0 {
+			if c.audio == nil || len(pkt.Payload) < 2 {
 				continue
 			}
 
+			if c.audio.Codec.Name == core.CodecAAC {
+				// sound format 8b, aac packet type 8b (0 - sequence header)
+				if pkt.Payload[1] == 0 {
+					continue
+				}
+				pkt.Payload = pkt.Payload[2:]
+			} else {
+				// G.711: sound format 8b, then the samples
+				pkt.Payload = pkt.Payload[1:]
+			}
+
 			pkt.Timestamp = TimeToRTP(pkt.Timestamp, c.audio.Codec.ClockRate)
-			pkt.Payload = pkt.Payload[2:]
 			c.audio.WriteRTP(pkt)
 
 		case TagVideo:
@@ -149,9 +175,18 @@ func (c *Producer) probe() error {
 	// 3. Sends a video packet in more than 3 seconds
 	waitVideo := true
 	waitAudio := true
-	timeout := time.Now().Add(time.Second * 5)
+	sawVideo := false
+	start := time.Now()
 
-	for (waitVideo || waitAudio) && time.Now().Before(timeout) {
+	for waitVideo || waitAudio {
+		if elapsed := time.Since(start); elapsed >= probeTimeout {
+			// video frames are arriving but their header has not: it comes
+			// with the next keyframe, see probeVideoTimeout
+			if !waitVideo || !sawVideo || elapsed >= probeVideoTimeout {
+				break
+			}
+		}
+
 		pkt, err := c.readPacket()
 		if err != nil {
 			return err
@@ -172,15 +207,23 @@ func (c *Producer) probe() error {
 			_ = pkt.Payload[0] & 0b0010    // SoundSize
 			_ = pkt.Payload[0] & 0b0001    // SoundType
 
-			if codecID != CodecAAC {
+			var codec *core.Codec
+
+			switch codecID {
+			case CodecAAC:
+				if pkt.Payload[1] != 0 { // check if header
+					continue
+				}
+				codec = aac.ConfigToCodec(pkt.Payload[2:])
+			case CodecPCMA:
+				// G.711 has no header tag: every tag is samples
+				codec = &core.Codec{Name: core.CodecPCMA, ClockRate: 8000, Channels: 1}
+			case CodecPCMU:
+				codec = &core.Codec{Name: core.CodecPCMU, ClockRate: 8000, Channels: 1}
+			default:
 				continue
 			}
 
-			if pkt.Payload[1] != 0 { // check if header
-				continue
-			}
-
-			codec := aac.ConfigToCodec(pkt.Payload[2:])
 			media := &core.Media{
 				Kind:      core.KindAudio,
 				Direction: core.DirectionRecvonly,
@@ -193,6 +236,11 @@ func (c *Producer) probe() error {
 			if !waitVideo {
 				continue
 			}
+
+			if len(pkt.Payload) < 2 {
+				continue
+			}
+			sawVideo = true
 
 			var codec *core.Codec
 
