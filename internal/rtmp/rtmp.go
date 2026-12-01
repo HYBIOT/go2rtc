@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
 	"github.com/AlexxIT/go2rtc/internal/app"
@@ -19,10 +20,20 @@ func Init() {
 	var conf struct {
 		Mod struct {
 			Listen string `yaml:"listen" json:"listen"`
+			// PublishSecret - see publish_key.go. Empty: only declared streams
+			// accept a publish, as before.
+			PublishSecret string `yaml:"publish_secret" json:"-"`
 		} `yaml:"rtmp"`
 	}
 
 	app.LoadConfig(&conf)
+
+	publishSecret = conf.Mod.PublishSecret
+	if publishSecret == "" {
+		// a Kubernetes Secret reaches a container as an env var far more
+		// easily than as a line of this config
+		publishSecret = os.Getenv("GO2RTC_RTMP_PUBLISH_SECRET")
+	}
 
 	log = app.GetLogger("rtmp")
 
@@ -70,7 +81,9 @@ func tcpHandle(netConn net.Conn) error {
 	// socket open for as long as it liked: nothing here closed it.
 	defer netConn.Close()
 
-	rtmpConn, err := rtmp.NewServer(netConn)
+	idle := &idleConn{Conn: netConn}
+
+	rtmpConn, err := rtmp.NewServer(idle)
 	if err != nil {
 		return err
 	}
@@ -102,10 +115,24 @@ func tcpHandle(netConn net.Conn) error {
 		return nil
 
 	case rtmp.CommandPublish:
-		stream := streams.Get(rtmpConn.App)
-		if stream == nil {
-			return errors.New("stream not found: " + rtmpConn.App)
+		name := rtmpConn.App
+
+		stream, err := openPublishStream(name)
+		if err != nil {
+			return err
 		}
+
+		// One publisher per stream, the latest wins. A camera on a mobile
+		// network comes back on a new connection while the old one is still
+		// half open; left in place, the dead one stays the stream's first
+		// producer and readers get nothing.
+		enter(name, netConn)
+		defer leave(name, netConn, stream)
+
+		// ...and a half-open publisher that nobody replaces must not sit
+		// here for ever: no deadline was left on the socket after the
+		// handshake (pkg/rtmp server.go clears it).
+		idle.arm()
 
 		if err = rtmpConn.WriteStart(); err != nil {
 			return err
@@ -120,7 +147,7 @@ func tcpHandle(netConn net.Conn) error {
 		// no media and block nothing but its own next attempt. Dropping it
 		// makes the publisher reconnect and be probed again.
 		if len(prod.GetMedias()) == 0 {
-			return errors.New("rtmp: no media from publisher: " + rtmpConn.App)
+			return errors.New("rtmp: no media from publisher: " + name)
 		}
 
 		stream.AddProducer(prod)
@@ -136,6 +163,8 @@ func tcpHandle(netConn net.Conn) error {
 }
 
 var log zerolog.Logger
+
+var publishSecret string
 
 func streamsHandle(url string) (core.Producer, error) {
 	return rtmp.DialPlay(url)
