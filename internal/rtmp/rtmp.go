@@ -66,6 +66,10 @@ func Init() {
 }
 
 func tcpHandle(netConn net.Conn) error {
+	// Without this a refused peer (unknown stream, bad handshake) kept its
+	// socket open for as long as it liked: nothing here closed it.
+	defer netConn.Close()
+
 	rtmpConn, err := rtmp.NewServer(netConn)
 	if err != nil {
 		return err
@@ -110,6 +114,13 @@ func tcpHandle(netConn net.Conn) error {
 		prod, err := rtmpConn.Producer()
 		if err != nil {
 			return err
+		}
+
+		// A publisher whose headers never came would sit in the stream with
+		// no media and block nothing but its own next attempt. Dropping it
+		// makes the publisher reconnect and be probed again.
+		if len(prod.GetMedias()) == 0 {
+			return errors.New("rtmp: no media from publisher: " + rtmpConn.App)
 		}
 
 		stream.AddProducer(prod)
