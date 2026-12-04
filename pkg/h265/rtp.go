@@ -106,6 +106,11 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 
 		clone := *packet
 		clone.Version = h264.RTPPacketVersionAVC
+		// RTP header extensions (e.g. ONVIF 0xABAC on keyframes) are not a
+		// composition time: mp4.Muxer reads ExtensionProfile as CTS.
+		clone.Extension = false
+		clone.ExtensionProfile = 0
+		clone.Extensions = nil
 		clone.Payload = buf
 
 		buf = buf[:0]
